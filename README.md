@@ -19,6 +19,45 @@ apkstart icon     app.apk [-o x.ico] [--raw x.png]
 apkstart extract  app.apk out/ [--prefix res/]  # zip-slip safe
 ```
 
+## ApkStart Player (Windows GUI)
+
+`player/` builds **`ApkStart Player.exe`**, a desktop app for importing
+Android apps and playing them:
+
+1. **Import:** drag files onto the window, or click **+ Import app**. It accepts
+   `.apk`, plus `.xapk`/`.apks` bundles (split APKs go through
+   `install-multiple`, and OBB game data is pushed to
+   `/sdcard/Android/obb/<package>/`). Files are copied into
+   `%LOCALAPPDATA%\ApkStartPlayer\apps\<package>\`, with the icon, name,
+   version, permissions (colour-coded by risk) and native-code support read by
+   this crate.
+2. **Play:** if Android isn't running, it boots the selected AVD with the
+   Android SDK emulator, waits for boot, installs the app if needed
+   (`adb install -r -g -t`), and launches its launcher activity. The game runs
+   in the Android Emulator window. The emulator keeps running between plays,
+   as in ApkStart, so the next Play is instant.
+3. **Updates:** importing a package that's already in the library runs
+   `apkstart diff` first. A safe update replaces it silently; otherwise a
+   dialog lists the blockers and warnings. If an install fails because of a
+   signature change or a downgrade, the player offers **Reinstall clean** (this
+   erases app data) or, for a downgrade, **Play the installed (newer)
+   version**.
+
+**Requirements:** the Android SDK with the Android Emulator and at least one
+AVD (Android Studio → Device Manager), and hardware virtualisation (WHPX). The
+SDK is found through `ANDROID_HOME`, `ANDROID_SDK_ROOT` or
+`%LOCALAPPDATA%\Android\Sdk`, or you can pick the folder in the app. CJK app
+names render using the Windows system fonts.
+
+Build it with:
+
+```powershell
+docker run --rm -v "${PWD}:/src" -w /src rust:1 sh -c "apt-get update -qq && apt-get install -y -qq gcc-mingw-w64-x86-64 && rustup target add x86_64-pc-windows-gnu && cargo build --release -p apkstart-player --target x86_64-pc-windows-gnu"
+```
+
+The exe is `target/x86_64-pc-windows-gnu/release/apkstart-player.exe` (about
+5 MB, with the icon embedded through MinGW `windres`).
+
 ## Module map (JS → Rust)
 
 | Upstream JS (`src/core/`) | Rust | Notes |

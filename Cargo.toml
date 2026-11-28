@@ -20,6 +20,9 @@ miniz_oxide = "0.8"
 # SHA-256 for signing-certificate fingerprints.
 sha2 = "0.10"
 
+[workspace]
+members = [".", "player"]
+
 [profile.release]
 opt-level = 3
 lto = true
