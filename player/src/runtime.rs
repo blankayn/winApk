@@ -120,7 +120,7 @@ impl Sdk {
     }
 
     /// Start the emulator detached (it keeps running after the player exits).
-    pub fn start_emulator(&self, avd: &str, log: &Path) -> Result<(), String> {
+    pub fn start_emulator(&self, avd: &str, extra: &[&str], log: &Path) -> Result<(), String> {
         if !self.has_emulator() {
             return Err("the Android SDK has no emulator installed (install \"Android Emulator\" in Android Studio's SDK Manager)".into());
         }
@@ -128,6 +128,7 @@ impl Sdk {
         let logf2 = logf.try_clone().map_err(|e| e.to_string())?;
         let mut c = Command::new(self.emulator());
         c.args(["-avd", avd, "-netdelay", "none", "-netspeed", "full", "-no-boot-anim"])
+            .args(extra)
             .current_dir(self.root.join("emulator"))
             .stdin(Stdio::null())
             .stdout(logf)
@@ -215,6 +216,54 @@ impl Sdk {
 
     pub fn force_stop(&self, serial: &str, pkg: &str) -> Result<(), String> {
         self.adb_out(Some(serial), &["shell", "am", "force-stop", pkg]).map(|_| ())
+    }
+
+    /// Name of the AVD running as `serial` (emulator console `avd name`).
+    pub fn running_avd(&self, serial: &str) -> Option<String> {
+        let out = self.adb_out(Some(serial), &["emu", "avd", "name"]).ok()?;
+        out.lines().map(str::trim).find(|l| !l.is_empty() && *l != "OK").map(str::to_string)
+    }
+
+    /// Save the quick-boot snapshot so the next start resumes instead of booting.
+    /// Bounded by `timeout`: with some host GPU drivers the emulator hangs while
+    /// writing GPU textures, and a Stop button must never hang with it.
+    pub fn save_quickboot(&self, serial: &str, timeout: Duration) -> Result<(), String> {
+        let mut child = self
+            .cmd(&self.adb())
+            .args(["-s", serial, "emu", "avd", "snapshot", "save", "default_boot"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("adb: {e}"))?;
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let o = child.wait_with_output().map_err(|e| e.to_string())?;
+                    let out = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+                    return if out.contains("KO") || !o.status.success() { Err(out.trim().to_string()) } else { Ok(()) };
+                }
+                Ok(None) if start.elapsed() > timeout => {
+                    let _ = child.kill();
+                    return Err(format!("timed out after {} s", timeout.as_secs()));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(250)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+
+    /// Number of emulators adb can see (online or not).
+    pub fn emulator_count(&self) -> usize {
+        self.adb_out(None, &["devices"]).map(|o| o.lines().filter(|l| l.starts_with("emulator-")).count()).unwrap_or(0)
+    }
+
+    /// Force-close the emulator engine. Only used when it hung; the caller
+    /// checks that it is the only emulator running.
+    pub fn force_kill_qemu(&self) -> Result<(), String> {
+        let mut c = self.cmd(Path::new("taskkill"));
+        c.args(["/F", "/IM", "qemu-system-x86_64.exe", "/IM", "qemu-system-x86_64-headless.exe"]);
+        c.output().map(|_| ()).map_err(|e| format!("taskkill: {e}"))
     }
 
     pub fn kill_emulator(&self, serial: &str) -> Result<(), String> {

@@ -90,6 +90,10 @@ pub fn app_dir(pkg: &str) -> PathBuf {
 pub struct Settings {
     pub sdk_path: Option<PathBuf>,
     pub avd: Option<String>,
+    /// Set after a snapshot save hung on this PC: the fast device then always
+    /// cold-boots (`-no-snapshot`) so nothing can hang or roll back data.
+    #[serde(default)]
+    pub quickboot_disabled: bool,
 }
 
 fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
@@ -312,9 +316,7 @@ pub fn remove(app: &LibApp) -> Result<(), String> {
 
 /// API level of an AVD, from its config (`image.sysdir.1=system-images\android-36\...`).
 pub fn avd_api(avd: &str) -> Option<i32> {
-    let home = std::env::var_os("ANDROID_AVD_HOME").map(PathBuf::from).or_else(|| {
-        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join(".android").join("avd"))
-    })?;
+    let home = crate::avd::avd_home();
     let cfg = fs::read_to_string(home.join(format!("{avd}.avd")).join("config.ini")).ok()?;
     let line = cfg.lines().find(|l| l.starts_with("image.sysdir.1"))?;
     let i = line.find("android-")? + "android-".len();

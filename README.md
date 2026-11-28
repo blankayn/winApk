@@ -43,8 +43,55 @@ Android apps and playing them:
    erases app data) or, for a downgrade, **Play the installed (newer)
    version**.
 
+### ⚡ Fast device: an AVD built in Rust
+
+The emulator lag isn't adb (adb only sends commands); it's the device setup.
+On a test laptop (i7-10510U, Intel UHD + GeForce MX250), the AVD Android
+Studio made had `hw.gpu.mode=auto`. The emulator rejected the Intel Vulkan
+driver (1.3.215, it needs 1.3.240) and **rendered every frame on the CPU with
+SwiftShader**, at 1080×2400, with 2 GB RAM and a cold boot every time.
+
+An AVD is configuration, not an emulator: `<Name>.ini` plus
+`<Name>.avd\config.ini`. Every missing key comes from the emulator's
+`lib\hardware-properties.ini`, and disk images are created on first boot.
+`player/src/avd.rs` writes one directly, with no Android Studio or avdmanager:
+
+- the best installed x86_64 system image (stable, Google APIs, API near 34)
+- `hw.gpu.mode=host`, launched with `-gpu host -feature -Vulkan` (games use
+  GLES on the real GPU, not CPU Vulkan)
+- 720×1600 @ 320 dpi, 2.3× fewer pixels than 1080×2400
+- RAM and cores sized to the PC: a quarter of RAM (2–4 GB), half the threads
+  (2–4)
+- quick boot on, cameras and mic off, 8 GB sparse data partition
+
+Click **⚡ Fast device** in the player, or run
+`"ApkStart Player.exe" --create-fast-device`.
+
+Measured on that laptop, both devices cold-booted and measured after Android
+settled:
+
+| | Android Studio AVD | Fast device |
+|---|---|---|
+| Renderer | SwiftShader (CPU) | GeForce MX250 (GPU) |
+| Notification shade ×10: frames drawn | 118 | **269** (2.3×) |
+| Median / 90th-percentile frame | 150 / 300 ms | **101 / 200 ms** |
+| Emulator CPU for that animation | 114.8 CPU-s | **87.4 CPU-s** (about 3× less per frame) |
+| Start | 89 s cold boot | **7.8 s quick boot** |
+
+On that hardware it's better, but still not 60 fps. The rest is the machine:
+a 15 W laptop CPU, a 2019 NVIDIA driver, and the Android 16 image. A current
+GPU driver, AC power, and an API 33/34 system image all help further.
+
+**Quick-boot safety net.** On that laptop, saving a second snapshot hung the
+emulator while it wrote GPU textures (old NVIDIA driver). So **Stop Android**
+saves with a 30 s deadline. If that's exceeded, the player force-closes the
+emulator, deletes the half-written snapshot (so the next start cold-boots from
+the real disk with no data rollback), and turns quick boot off on that PC.
+You can turn it back on from the ⚙ menu.
+
 **Requirements:** the Android SDK with the Android Emulator and at least one
-AVD (Android Studio → Device Manager), and hardware virtualisation (WHPX). The
+x86_64 system image (Android Studio → SDK Manager), and hardware
+virtualisation (WHPX). With no AVD, click **⚡ Fast device**. The
 SDK is found through `ANDROID_HOME`, `ANDROID_SDK_ROOT` or
 `%LOCALAPPDATA%\Android\Sdk`, or you can pick the folder in the app. CJK app
 names render using the Windows system fonts.

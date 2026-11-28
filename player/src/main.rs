@@ -3,6 +3,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod avd;
 mod library;
 mod runtime;
 
@@ -39,9 +40,12 @@ struct RuntimeStatus {
     booted: bool,
 }
 
+#[derive(Default)]
 struct JobOk {
     message: String,
     played: Option<(String, i64)>,
+    /// A snapshot save hung: turn quick boot off for this PC.
+    disable_quickboot: bool,
 }
 
 enum Msg {
@@ -180,8 +184,41 @@ impl PlayerApp {
         find_sdk(self.settings.sdk_path.as_deref()).map(|root| Sdk { root })
     }
 
+    /// Chosen AVD: the user's pick, else our fast device, else the first one.
     fn avd(&self) -> Option<String> {
-        self.settings.avd.clone().filter(|a| self.avds.contains(a)).or_else(|| self.avds.first().cloned())
+        self.settings
+            .avd
+            .clone()
+            .filter(|a| self.avds.contains(a))
+            .or_else(|| self.avds.iter().find(|a| *a == avd::PLAYER_AVD).cloned())
+            .or_else(|| self.avds.first().cloned())
+    }
+
+    /// Build (or rebuild) the player's own tuned AVD in Rust.
+    fn create_fast_device(&mut self, replace: bool) {
+        let Some(sdk) = self.sdk() else { return };
+        if replace && self.status.device.is_some() {
+            self.log(Level::Error, "Stop Android before rebuilding the fast device.");
+            return;
+        }
+        match avd::create(&sdk.root, avd::PLAYER_AVD, replace) {
+            Ok((img, p)) => {
+                self.settings.avd = Some(avd::PLAYER_AVD.to_string());
+                let _ = library::save_settings(&self.settings);
+                if !self.avds.iter().any(|a| a == avd::PLAYER_AVD) {
+                    self.avds.push(avd::PLAYER_AVD.to_string());
+                }
+                self.log(Level::Ok, format!(
+                    "Created fast device {}: {}, {}x{} @{}dpi, {} MB RAM, {} cores, GPU {}. The first start boots fully, then it quick-boots.",
+                    avd::PLAYER_AVD, img.describe(), p.width, p.height, p.density, p.ram_mb, p.cores, p.gpu_mode
+                ));
+                for a in &mut self.library {
+                    a.installed_version = None; // a new device has nothing installed
+                }
+                self.save();
+            }
+            Err(e) => self.log(Level::Error, format!("Could not create the fast device: {e}")),
+        }
     }
 
     fn runtime_api(&self) -> i32 {
@@ -253,7 +290,7 @@ impl PlayerApp {
         });
     }
 
-    fn ensure_device(sdk: &Sdk, avd: Option<&str>, bus: &Bus) -> Result<String, String> {
+    fn ensure_device(sdk: &Sdk, avd: Option<&str>, no_quickboot: bool, bus: &Bus) -> Result<String, String> {
         if let Some(s) = sdk.online_device() {
             if sdk.boot_completed(&s) {
                 return Ok(s);
@@ -261,35 +298,75 @@ impl PlayerApp {
             bus.log(Level::Info, format!("{s} is still booting..."));
             return sdk.wait_boot(BOOT_TIMEOUT, |m| bus.log(Level::Info, m));
         }
-        let avd = avd.ok_or("No Android Virtual Device found. Create one in Android Studio (Device Manager).")?;
-        bus.log(Level::Info, format!("Starting Android ({avd}). The first boot can take 1-3 minutes..."));
-        sdk.start_emulator(avd, &library::data_dir().join("emulator.log"))?;
-        sdk.wait_boot(BOOT_TIMEOUT, |m| bus.log(Level::Info, m))
+        let avd = avd.ok_or("No Android device yet. Click \"Fast device\" to create one.")?;
+        let fast = avd == avd::PLAYER_AVD;
+        let mut flags: Vec<&str> = if fast { avd::PLAYER_AVD_FLAGS.to_vec() } else { Vec::new() };
+        if fast && no_quickboot {
+            flags.push("-no-snapshot");
+        }
+        let quick = fast && !no_quickboot && avd::avd_home().join(format!("{avd}.avd")).join("snapshots").join("default_boot").is_dir();
+        bus.log(Level::Info, if quick {
+            format!("Starting Android ({avd}) from its quick-boot snapshot...")
+        } else {
+            format!("Starting Android ({avd}). The first boot can take 1-3 minutes...")
+        });
+        let started = std::time::Instant::now();
+        sdk.start_emulator(avd, &flags, &library::data_dir().join("emulator.log"))?;
+        let serial = sdk.wait_boot(BOOT_TIMEOUT, |m| bus.log(Level::Info, m))?;
+        bus.log(Level::Info, format!("Android booted in {} s", started.elapsed().as_secs()));
+        Ok(serial)
     }
 
     fn start_runtime(&mut self) {
         let avd = self.avd();
+        let no_qb = self.settings.quickboot_disabled;
         self.runtime_job("Starting Android", None, move |sdk, bus| {
-            let s = Self::ensure_device(sdk, avd.as_deref(), bus)?;
-            Ok(JobOk { message: format!("Android is ready ({s})"), played: None })
+            let s = Self::ensure_device(sdk, avd.as_deref(), no_qb, bus)?;
+            Ok(JobOk { message: format!("Android is ready ({s})"), played: None, ..Default::default() })
         });
     }
 
     fn stop_runtime(&mut self) {
         let dev = self.status.device.clone();
-        self.runtime_job("Stopping Android", None, move |sdk, _| {
+        let no_qb = self.settings.quickboot_disabled;
+        self.runtime_job("Stopping Android", None, move |sdk, bus| {
             let d = dev.ok_or("Android isn't running")?;
+            let mut note = String::new();
+            let mut disable = false;
+            if !no_qb && sdk.running_avd(&d).as_deref() == Some(avd::PLAYER_AVD) {
+                bus.log(Level::Info, "Saving the quick-boot snapshot...");
+                match sdk.save_quickboot(&d, Duration::from_secs(30)) {
+                    Ok(()) => note = " (quick-boot snapshot saved: next start takes seconds)".into(),
+                    Err(e) => {
+                        bus.log(Level::Warn, format!("Quick-boot snapshot failed ({e}). Turning quick boot off on this PC."));
+                        // A half-written snapshot would roll the device back on the next
+                        // start; delete it so the next start cold-boots from the real disk.
+                        if sdk.emulator_count() <= 1 {
+                            let _ = sdk.force_kill_qemu();
+                            std::thread::sleep(Duration::from_secs(3));
+                        }
+                        let snap = avd::avd_home().join(format!("{}.avd", avd::PLAYER_AVD)).join("snapshots").join("default_boot");
+                        let _ = std::fs::remove_dir_all(snap);
+                        disable = true;
+                        note = " (quick boot is now off: starts will cold-boot)".into();
+                    }
+                }
+            }
+            if disable {
+                return Ok(JobOk { message: format!("Android stopped{note}"), disable_quickboot: true, ..Default::default() });
+            }
             sdk.kill_emulator(&d)?;
-            Ok(JobOk { message: "Android stopped".into(), played: None })
+            Ok(JobOk { message: format!("Android stopped{note}"), played: None, ..Default::default() })
         });
     }
 
     fn play(&mut self, app: LibApp, clean: bool) {
         let avd = self.avd();
+        let no_qb = self.settings.quickboot_disabled;
         let pkg = app.package.clone();
         self.selected = Some(pkg.clone());
         self.runtime_job(&format!("Launching {}", app.label), Some(pkg), move |sdk, bus| {
-            let serial = Self::ensure_device(sdk, avd.as_deref(), bus)?;
+            let serial = Self::ensure_device(sdk, avd.as_deref(), no_qb, bus)?;
             let installed = sdk.installed_version(&serial, &app.package);
             if clean {
                 bus.log(Level::Warn, format!("Uninstalling the old {} (its data is erased)...", app.label));
@@ -306,18 +383,19 @@ impl PlayerApp {
                 bus.log(Level::Info, format!("{} {} is already installed", app.label, app.version_name));
             }
             let comp = sdk.launch(&serial, &app.package, app.launch_activity.as_deref())?;
-            Ok(JobOk { message: format!("Playing {} - see the Android Emulator window ({comp})", app.label), played: Some((app.package.clone(), app.version_code)) })
+            Ok(JobOk { message: format!("Playing {} - see the Android Emulator window ({comp})", app.label), played: Some((app.package.clone(), app.version_code)), ..Default::default() })
         });
     }
 
     /// Launch whatever version is already on the emulator, without installing.
     fn launch_installed(&mut self, app: LibApp) {
         let avd = self.avd();
+        let no_qb = self.settings.quickboot_disabled;
         self.runtime_job(&format!("Launching {}", app.label), Some(app.package.clone()), move |sdk, bus| {
-            let serial = Self::ensure_device(sdk, avd.as_deref(), bus)?;
+            let serial = Self::ensure_device(sdk, avd.as_deref(), no_qb, bus)?;
             let v = sdk.installed_version(&serial, &app.package).ok_or_else(|| format!("{} is not installed on the emulator", app.label))?;
             let comp = sdk.launch(&serial, &app.package, app.launch_activity.as_deref())?;
-            Ok(JobOk { message: format!("Playing the installed {} (versionCode {v}) - see the Android Emulator window ({comp})", app.label), played: None })
+            Ok(JobOk { message: format!("Playing the installed {} (versionCode {v}) - see the Android Emulator window ({comp})", app.label), played: None, ..Default::default() })
         });
     }
 
@@ -326,7 +404,7 @@ impl PlayerApp {
         self.runtime_job(label, Some(pkg.clone()), move |sdk, _| {
             let d = dev.ok_or("Android isn't running")?;
             f(sdk, &d, &pkg)?;
-            Ok(JobOk { message: format!("{done}: {pkg}"), played: None })
+            Ok(JobOk { message: format!("{done}: {pkg}"), played: None, ..Default::default() })
         });
     }
 
@@ -365,6 +443,10 @@ impl PlayerApp {
                     self.busy = None;
                     match result {
                         Ok(ok) => {
+                            if ok.disable_quickboot {
+                                self.settings.quickboot_disabled = true;
+                                let _ = library::save_settings(&self.settings);
+                            }
                             if let Some((p, vc)) = ok.played {
                                 if let Some(a) = self.library.iter_mut().find(|a| a.package == p) {
                                     a.installed_version = Some(vc);
@@ -448,12 +530,39 @@ impl PlayerApp {
                     } else if ui.add_enabled(idle && self.status.sdk.is_some(), egui::Button::new("Start Android")).clicked() {
                         self.start_runtime();
                     }
+                    if self.status.sdk.is_some() {
+                        let has_fast = self.avds.iter().any(|a| a == avd::PLAYER_AVD);
+                        ui.menu_button("\u{2699}", |ui| {
+                            if ui.add_enabled(idle, egui::Button::new(if has_fast { "Rebuild fast device (erases apps on it)" } else { "Create fast device" })).clicked() {
+                                self.create_fast_device(has_fast);
+                                ui.close_menu();
+                            }
+                            let mut qb = !self.settings.quickboot_disabled;
+                            if ui.checkbox(&mut qb, "Quick boot for the fast device").on_hover_text("Resume from a snapshot in seconds. Turned off automatically if saving a snapshot hangs on this PC.").changed() {
+                                self.settings.quickboot_disabled = !qb;
+                                let _ = library::save_settings(&self.settings);
+                            }
+                            if ui.button("Open library folder").clicked() {
+                                let _ = std::process::Command::new("explorer").arg(library::data_dir()).spawn();
+                                ui.close_menu();
+                            }
+                        });
+                        if !has_fast
+                            && ui
+                                .add_enabled(idle, egui::Button::new(RichText::new("\u{26A1} Fast device").strong().color(Color32::BLACK)).fill(AMBER))
+                                .on_hover_text("Create a tuned Android device: GPU rendering, 720x1600, more RAM, quick boot")
+                                .clicked()
+                        {
+                            self.create_fast_device(false);
+                        }
+                    }
                     if !self.avds.is_empty() {
                         let current = self.avd().unwrap_or_default();
                         let mut chosen = current.clone();
-                        egui::ComboBox::from_id_salt("avd").selected_text(&chosen).width(150.0).show_ui(ui, |ui| {
+                        let shown = |a: &str| if a == avd::PLAYER_AVD { "\u{26A1} Fast device".to_string() } else { a.to_string() };
+                        egui::ComboBox::from_id_salt("avd").selected_text(shown(&chosen)).width(150.0).show_ui(ui, |ui| {
                             for a in &self.avds {
-                                ui.selectable_value(&mut chosen, a.clone(), a);
+                                ui.selectable_value(&mut chosen, a.clone(), shown(a));
                             }
                         });
                         if chosen != current {
@@ -779,6 +888,26 @@ impl eframe::App for PlayerApp {
 
 fn main() -> eframe::Result {
     let _ = std::fs::create_dir_all(library::data_dir());
+    // Headless: `ApkStart Player.exe --create-fast-device [--rebuild]` builds the
+    // tuned AVD and exits (for scripts/installers). The result goes to player.log.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--create-fast-device") {
+        let settings = library::load_settings();
+        let msg = match find_sdk(settings.sdk_path.as_deref()) {
+            None => "create-fast-device: no Android SDK found".to_string(),
+            Some(root) => match avd::create(&root, avd::PLAYER_AVD, args.iter().any(|a| a == "--rebuild")) {
+                Ok((img, p)) => format!(
+                    "create-fast-device: created {} on {} ({}x{} @{}dpi, {} MB, {} cores, gpu {})",
+                    avd::PLAYER_AVD, img.describe(), p.width, p.height, p.density, p.ram_mb, p.cores, p.gpu_mode
+                ),
+                Err(e) => format!("create-fast-device: failed: {e}"),
+            },
+        };
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(library::data_dir().join("player.log")) {
+            let _ = writeln!(f, "{} {msg}", library::now());
+        }
+        std::process::exit(if msg.contains("failed") || msg.contains("no Android") { 1 } else { 0 });
+    }
     let initial: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.is_file()).collect();
     let icon = image::load_from_memory(&apkstart::icon::draw_app_icon(64)).map(|i| i.to_rgba8()).ok();
     let mut viewport = egui::ViewportBuilder::default()
