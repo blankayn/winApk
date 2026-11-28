@@ -1,0 +1,27 @@
+[package]
+name = "apkstart-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust port of ApkStart's offline APK engine (ZIP/AXML/ARSC/icon) plus an APK upgrade diff"
+license = "MIT"
+rust-version = "1.74"
+
+[lib]
+name = "apkstart"
+path = "src/lib.rs"
+
+[[bin]]
+name = "apkstart"
+path = "src/main.rs"
+
+[dependencies]
+# Raw DEFLATE (ZIP entries) and zlib (PNG IDAT). Pure Rust, no C toolchain needed.
+miniz_oxide = "0.8"
+# SHA-256 for signing-certificate fingerprints.
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
