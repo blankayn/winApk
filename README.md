@@ -129,27 +129,7 @@ ApkStart installs apps with `adb install -r -g -t` on an x86_64 API-34 image.
 That has consequences the app never shows you. `diff` checks for them before
 anything is installed:
 
-| Finding | Severity | Why it matters in ApkStart |
-|---|---|---|
-| `SIGNATURE_MISMATCH` | blocker | `INSTALL_FAILED_UPDATE_INCOMPATIBLE`; the only fix (uninstall) erases app data |
-| `VERSION_DOWNGRADE` | blocker | `INSTALL_FAILED_VERSION_DOWNGRADE` |
-| `PACKAGE_MISMATCH` | blocker | Not an update; it installs as a second app |
-| `UNSIGNED` | blocker | Android refuses unsigned APKs |
-| `MIN_SDK_TOO_HIGH` | blocker | minSdk above the runtime API (`--api`, default 34) |
-| `TARGET_SDK_DEPRECATED` | blocker | Android 14+ blocks targetSdk < 23 |
-| `NEW_DANGEROUS_PERMISSION` | warning | `-g` **grants it silently**, with no prompt |
-| `NEW_SPECIAL_PERMISSION` | warning | Overlay, accessibility, install packages, all-files access... |
-| `NEW_EXPORTED_COMPONENT` | warning | Other apps can start it without a permission |
-| `ARM_ONLY` | warning | Runs through the native bridge on x86_64 (slow, or won't start) |
-| `NO_LAUNCHER` | warning | ApkStart can't make a desktop shortcut for it |
-| `DEBUGGABLE` / `TEST_ONLY` / `CLEARTEXT` / `DEBUG_SIGNED` | warning | Security flags that became true |
-| `ORIENTATION_CHANGED`, `LAUNCHER_CHANGED`, `LABEL_CHANGED`, ABI/lib/permission/component lists, size | info | Emulator panel choice, shortcut name, etc. |
 
-**Verdict and exit code:** `ok` (0), `review` (0, or 2 with `--strict`),
-`blocked` (3). Errors exit 1 and usage errors exit 64, so `diff` can gate a
-script or CI job.
-
-```
 $ apkstart diff app-1.0.apk app-1.1.apk
 BLOCKER SIGNATURE_MISMATCH        signing certificate changed: install fails with INSTALL_FAILED_UPDATE_INCOMPATIBLE; ...
 WARN    NEW_DANGEROUS_PERMISSION  android.permission.READ_CONTACTS (contacts): runtime permission that ApkStart's `adb install -g` grants without asking
